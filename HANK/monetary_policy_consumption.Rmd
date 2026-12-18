@@ -1,0 +1,449 @@
+---
+title: "Do Interest-Rate Hikes Change Household Spending in India?"
+subtitle: "National income groups, and urban vs rural (CMIE, RBI, MoSPI data)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 9, fig.height = 5)
+```
+
+
+**Question:** if the RBI raises the repo rate by 0.25 percentage points (25 basis points), how much does household spending change in the next 12 months, and does it differ by income group or by urban / rural?
+
+
+# Setup
+
+```{r packages}
+# Run once if needed:
+# install.packages(c("readxl","dplyr","tidyr","ggplot2","tseries",
+#                    "vars","ARDL","MASS","sandwich","knitr"))
+
+library(readxl)    # read Excel
+library(dplyr)     # data wrangling
+library(tidyr)     # reshape for plots
+library(ggplot2)   # charts
+library(tseries)   # adf.test, kpss.test (stationarity)
+library(vars)      # VAR, Cholesky impulse responses
+library(ARDL)      # ARDL model + bounds test
+library(sandwich)  # Newey-West (robust) standard errors
+library(knitr)     # nice tables
+
+# ---- Settings you can change ----
+book2_path <- "Book2.xlsx"
+cmie_path  <- "Total_Expenditure_by_Income_Group_India_Rs_million_September_2021_to_August_2026.xls"
+shock_size <- 0.25   # a 25 basis point (0.25 pp) repo hike
+n_boot     <- 200    # bootstrap repeats for IRF bands (use 500 for final results)
+set.seed(42)
+
+groups <- c("all", "g1", "g2", "g3", "g4", "g5")
+labels <- c("All groups", "<= Rs 8k", "Rs 8-15k", "Rs 15-40k", "Rs 40-80k", "> Rs 80k")
+```
+
+# Load the data
+
+## National data (Book2.xlsx, 60 months: Feb 2021 - Jan 2026)
+
+```{r load-book2}
+b <- read_excel(book2_path)
+names(b) <- trimws(names(b))        # one column name has a trailing space
+
+national <- b %>%
+  transmute(date = as.Date(Date),
+            N_all = `All income groups`, N_g1 = le8k, N_g2 = `8k15`,
+            N_g3 = `15k40k`, N_g4 = `40k80k`, N_g5 = gt80k,
+            repo = `Repo Rate`, iip = `IIP Index`, cpi = cpi_inflation)
+
+macro <- national |> 
+  dplyr::select(c(date, repo, iip, cpi))   # reused for urban / rural
+head(national)
+```
+
+## Urban and rural data (CMIE expenditure file, Sep 2021 - Aug 2026)
+
+
+```{r load-cmie}
+raw   <- readLines(cmie_path, encoding = "latin1", warn = FALSE)
+raw   <- raw[grepl("^[A-Z][a-z]{2}-[0-9]{2}\t", raw)]       # keep rows like "Sep-21<TAB>..."
+parts <- strsplit(raw, "\t")
+mat   <- do.call(rbind, lapply(parts, function(p) c(p[1], gsub("[\",]", "", p[2:19]))))
+
+cmie <- data.frame(date = as.Date(paste0("01-", trimws(mat[, 1])), format = "%d-%b-%y"),
+                   apply(mat[, 2:19], 2, as.numeric))
+# 18 columns = Total (6), Urban (6), Rural (6)
+names(cmie)[-1] <- c(paste0("T_", groups), paste0("U_", groups), paste0("R_", groups))
+
+# Join with the macro series. Book2 ends Jan 2026, so we use the overlap only.
+urban <- inner_join(macro, cmie %>% dplyr::select(date, starts_with("U_")), by = "date")
+rural <- inner_join(macro, cmie %>% dplyr::select(date, starts_with("R_")), by = "date")
+
+c(national = nrow(national), urban = nrow(urban), rural = nrow(rural))
+```
+
+# Prepare variables
+
+One helper builds everything we need for one spending series:
+
+* `d_c` = monthly **growth** of spending (%), the main outcome
+* `drepo` = **change** in the repo rate (pp), our policy shock
+* `diip` = IIP growth (%), `cpi` = inflation (%) - controls
+* `oct` = festival-month dummy (spending jumps every October)
+* `covid` = dummy for Apr-Jun 2021 (only matters for the national data)
+
+```{r prep}
+get_data <- function(df, y) {
+  d <- data.frame(date = df$date, c = df[[y]], repo = df$repo,
+                  iip = df$iip, cpi = df$cpi)
+  d$ln_c   <- log(d$c)
+  d$lniip  <- log(d$iip)
+  d$d_c    <- c(NA, 100 * diff(d$ln_c))
+  d$diip   <- c(NA, 100 * diff(d$lniip))
+  d$drepo  <- c(NA, diff(d$repo))
+  d$oct    <- as.numeric(format(d$date, "%m") == "10")
+  d$covid  <- as.numeric(d$date >= as.Date("2021-04-01") & d$date <= as.Date("2021-06-01"))
+  d
+}
+
+# Control dummies: drop 'covid' when it is all zero (urban/rural sample starts Sep 2021)
+controls <- function(d) c("oct", if (sum(d$covid) > 0) "covid")
+```
+
+# Exploratory data analysis (national data)
+
+## Descriptive statistics
+
+```{r desc}
+summ <- function(x) c(Mean = mean(x), SD = sd(x), Min = min(x),
+                      Median = median(x), Max = max(x))
+
+lv <- t(sapply(paste0("N_", groups), function(g) summ(national[[g]])))
+rownames(lv) <- labels
+kable(round(lv, 0), caption = "Monthly spending by income group (Rs)")
+
+gr <- t(sapply(paste0("N_", groups), function(g) summ(get_data(national, g)$d_c[-1])))
+rownames(gr) <- labels
+kable(round(gr, 2), caption = "Monthly spending GROWTH (%)")
+```
+
+## Trends
+
+```{r trend-plot}
+national %>%
+  dplyr::select(date, starts_with("N_")) %>%
+  pivot_longer(-date) %>%
+  mutate(name = factor(name, levels = paste0("N_", groups), labels = labels)) %>%
+  ggplot(aes(date, value, colour = name)) + geom_line(linewidth = 0.8) +
+  labs(title = "Monthly spending by income group", x = NULL, y = "Rs", colour = NULL) +
+  theme_minimal()
+```
+
+```{r macro-plot}
+macro %>%
+  pivot_longer(-date) %>%
+  ggplot(aes(date, value)) + geom_line(colour = "navy") +
+  facet_wrap(~name, scales = "free_y", ncol = 1) +
+  labs(title = "Repo rate (%), IIP index, CPI inflation (%)", x = NULL, y = NULL) +
+  theme_minimal()
+```
+
+## How spread-out is monthly growth?
+
+```{r growth-box}
+growth <- sapply(paste0("N_", groups[-1]), function(g) get_data(national, g)$d_c)
+colnames(growth) <- labels[-1]
+
+as.data.frame(growth) %>%
+  pivot_longer(everything()) %>% filter(!is.na(value)) %>%
+  mutate(name = factor(name, levels = labels[-1])) %>%
+  ggplot(aes(name, value, fill = name)) + geom_boxplot(show.legend = FALSE) +
+  labs(title = "Monthly spending growth (%) by income group", x = NULL, y = "%") +
+  theme_minimal()
+```
+
+## Correlation with repo-rate changes
+
+```{r corr}
+cm <- cbind(drepo = get_data(national, "N_all")$drepo, growth)
+kable(round(cor(cm, use = "complete.obs")[1, -1, drop = FALSE], 2),
+      caption = "Correlation of repo-rate change with spending growth")
+```
+
+## Urban and rural: what share of spending does each income band have?
+
+This chart matters. If a band's share moves a lot, households are **changing bands** (moving up as incomes rise), not just changing spending.
+
+```{r share-plot}
+share_plot <- function(df, prefix, title) {
+  df %>%
+    transmute(date, across(paste0(prefix, groups[-1]), ~ 100 * .x / .data[[paste0(prefix, "all")]])) %>%
+    pivot_longer(-date) %>%
+    mutate(name = factor(name, levels = rev(paste0(prefix, groups[-1])), labels = rev(labels[-1]))) %>%
+    ggplot(aes(date, value, fill = name)) + geom_area() +
+    labs(title = title, x = NULL, y = "% of region's spending", fill = NULL) +
+    theme_minimal()
+}
+share_plot(urban, "U_", "Urban: share of spending by income band")
+share_plot(rural, "R_", "Rural: share of spending by income band")
+```
+
+# Check stationarity
+
+Regressions on trending series can give false results. ADF: a **small** p-value means stationary. KPSS: a **large** p-value means stationary.
+
+```{r stationarity}
+d_all <- na.omit(get_data(national, "N_all"))
+
+test_one <- function(x) c(ADF_p = adf.test(x)$p.value, KPSS_p = kpss.test(x)$p.value)
+stat <- rbind("ln(spending)"      = test_one(d_all$ln_c),
+              "spending growth"   = test_one(d_all$d_c),
+              "repo rate (level)" = test_one(d_all$repo),
+              "repo change"       = test_one(d_all$drepo),
+              "ln(IIP)"           = test_one(d_all$lniip),
+              "IIP growth"        = test_one(d_all$diip),
+              "CPI inflation"     = test_one(d_all$cpi))
+kable(round(stat, 3))
+```
+
+**Reading:** the *levels* (log spending, repo, log IIP) are trending, so we model **growth rates** and **repo changes**, which are stable.
+
+# The three models (as simple functions)
+
+Each function takes one spending series and returns the effect of a **+25bp repo hike**.
+
+## Model A - VAR with Cholesky decomposition
+
+A VAR lets all variables affect each other over time. The **Cholesky order** says who reacts to whom *within the same month*:
+
+`IIP growth -> CPI -> repo change -> spending growth`
+
+Meaning: output and prices are slow to react to the RBI, the RBI reacts to output and prices, and household spending can react to the RBI at once. We then trace the **cumulative impulse response**: the total % change in spending over the next 12 months after a repo shock.
+
+```{r var-fun}
+run_var <- function(d, p = 2) {
+  d <- na.omit(d)
+  y <- d[, c("diip", "cpi", "drepo", "d_c")]               # <- Cholesky order
+  x <- as.matrix(d[, controls(d), drop = FALSE])           # festival (and covid) dummies
+
+  m    <- VAR(y, p = p, type = "const", exogen = x)        # 2 lags, kept simple
+  size <- chol(summary(m)$covres)[3, 3]                    # size of a 1-SD repo shock
+  k    <- shock_size / size                                # rescale to +25bp
+
+  ir <- tryCatch(
+    irf(m, impulse = "drepo", response = "d_c", n.ahead = 12, ortho = TRUE,
+        cumulative = TRUE, boot = TRUE, runs = n_boot, ci = 0.68),   # 68% band
+    error = function(e) irf(m, impulse = "drepo", response = "d_c", n.ahead = 12,
+                            ortho = TRUE, cumulative = TRUE, boot = FALSE))
+  has_ci <- !is.null(ir$Lower)
+
+  data.frame(h  = 0:12,
+             est = ir$irf$drepo[, 1] * k,
+             lo  = if (has_ci) ir$Lower$drepo[, 1] * k else NA,
+             hi  = if (has_ci) ir$Upper$drepo[, 1] * k else NA)
+}
+```
+
+## Model B - ARDL (short run) and bounds test (long run)
+
+* **Short-run ARDL:** spending growth depends on its own last value, the current and last 4 months of repo changes, IIP growth and CPI. We add up the repo coefficients to get the total effect of a repo change (then scale to 25bp).
+* **Bounds test:** asks whether spending and the repo rate move together in the **long run** (cointegration). A small p-value (< 0.05) says yes.
+
+```{r ardl-fun}
+run_ardl <- function(d) {
+  d <- na.omit(d)
+  ctrl <- paste(controls(d), collapse = " + ")
+  dd   <- d[, setdiff(names(d), "date")]
+
+  # Short-run model (growth rates). order = (own lag, repo lags, IIP lags, CPI lags)
+  m  <- ardl(as.formula(paste("d_c ~ drepo + diip + cpi |", ctrl)), data = dd, order = c(1, 4, 1, 1))
+  b  <- coef(m);  V <- NeweyWest(m, lag = 3, prewhite = FALSE)    # robust std errors
+  ir <- grep("drepo", names(b))
+  est <- sum(b[ir]);  se <- sqrt(sum(V[ir, ir]))
+
+  # Long-run bounds test (levels)
+  m2 <- ardl(as.formula(paste("ln_c ~ repo + lniip + cpi |", ctrl)), data = dd, order = c(1, 1, 1, 1))
+  bt <- bounds_f_test(m2, case = 3)
+
+  c(ARDL_effect = shock_size * est, ARDL_p = 2 * pnorm(-abs(est / se)),
+    Bounds_F = unname(bt$statistic), Bounds_p = bt$p.value)
+}
+```
+
+## Model C - Robust OLS
+
+Ordinary OLS can be pulled around by a few extreme months (festivals, shocks). **Robust regression (Huber)** gives less weight to those months. We also report plain OLS with Newey-West standard errors for comparison.
+
+```{r robust-fun}
+sum_effect <- function(m, V) {                      # add up the repo lags
+  b <- coef(m); i <- grep("drepo_l", names(b))
+  est <- sum(b[i]); se <- sqrt(sum(V[i, i]))
+  c(est = shock_size * est, p = 2 * pnorm(-abs(est / se)))
+}
+
+run_robust <- function(d) {
+  d$d_c1 <- dplyr::lag(d$d_c, 1)
+  for (k in 0:4) d[[paste0("drepo_l", k)]] <- dplyr::lag(d$drepo, k)
+  d <- na.omit(d)
+
+  rhs <- c("d_c1", paste0("drepo_l", 0:4), "diip", "cpi", controls(d))
+  f   <- as.formula(paste("d_c ~", paste(rhs, collapse = " + ")))
+
+  ols <- lm(f, data = d)
+  hub <- MASS::rlm(f, data = d, psi = MASS::psi.huber)
+
+  o <- sum_effect(ols, NeweyWest(ols, lag = 3, prewhite = FALSE))
+  h <- sum_effect(hub, vcov(hub))
+  c(OLS_effect = unname(o["est"]), OLS_p = unname(o["p"]),
+    Huber_effect = unname(h["est"]), Huber_p = unname(h["p"]))
+}
+```
+
+# Combined: National, Urban, Rural
+
+One loop runs all three models for every income group in a dataset.
+
+```{r run-all}
+run_all <- function(df, prefix, region) {
+  res <- list(); irfs <- list()
+  for (i in seq_along(groups)) {
+    d <- get_data(df, paste0(prefix, groups[i]))
+    v <- run_var(d)
+    a <- run_ardl(d)
+    r <- run_robust(d)
+
+    irfs[[i]] <- cbind(region = region, group = labels[i], v)
+    res[[i]]  <- data.frame(Region = region, Group = labels[i],
+                            VAR_12m = v$est[13], VAR_lo68 = v$lo[13], VAR_hi68 = v$hi[13],
+                            t(a), t(r), row.names = NULL)
+  }
+  list(table = bind_rows(res), irf = bind_rows(irfs))
+}
+
+nat <- run_all(national, "N_", "National")
+urb <- run_all(urban,    "U_", "Urban")
+rur <- run_all(rural,    "R_", "Rural")
+
+results <- bind_rows(nat$table, urb$table, rur$table)
+irf_all <- bind_rows(nat$irf,   urb$irf,   rur$irf)
+```
+
+## Results table: effect of a +25bp repo hike on spending (%)
+
+* `VAR_12m` = total change after 12 months, with a 68% band (`lo68`, `hi68`)
+* `ARDL_effect`, `OLS_effect`, `Huber_effect` = total effect from the distributed lags
+* `*_p` = p-values (below 0.05 = statistically clear; below 0.10 = weak evidence)
+* `Bounds_p` = long-run link test (below 0.05 = long-run link)
+
+```{r results-table}
+kable(results %>% mutate(across(where(is.numeric), ~ round(.x, 2))))
+```
+
+```{r save-results}
+write.csv(results, "results_summary.csv", row.names = FALSE)   # for Excel
+```
+
+## Impulse-response charts (VAR)
+
+The line is the best guess; the shaded area is the 68% band. **If the band covers zero, we cannot be sure there is any effect.**
+
+```{r irf-plots, fig.height = 8, fig.width = 10}
+irf_all %>%
+  mutate(group = factor(group, levels = labels),
+         region = factor(region, levels = c("National", "Urban", "Rural"))) %>%
+  ggplot(aes(h, est)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.25, fill = "steelblue") +
+  geom_line(colour = "steelblue", linewidth = 0.9) +
+  geom_hline(yintercept = 0) +
+  facet_grid(region ~ group, scales = "free_y") +
+  labs(title = "Cumulative response of spending to a +25bp repo hike",
+       x = "Months after the hike", y = "% change in spending") +
+  theme_minimal()
+```
+
+## Do the three methods agree?
+
+```{r forest, fig.height = 7}
+results %>%
+  dplyr::select(Region, Group, VAR = VAR_12m, ARDL = ARDL_effect, `Robust OLS` = Huber_effect) %>%
+  pivot_longer(c(VAR, ARDL, `Robust OLS`), names_to = "Method", values_to = "Effect") %>%
+  mutate(
+    Group = factor(Group, levels = rev(labels)),
+    Region = factor(Region, levels = c("National", "Urban", "Rural")),
+    Method = factor(Method, levels = c("VAR", "ARDL", "Robust OLS"))
+  ) %>%
+  ggplot(aes(x = Effect, y = Group, colour = Method, shape = Method)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_point(size = 2.8, position = position_dodge(width = 0.5), na.rm = TRUE) +
+  facet_wrap(~Region, scales = "free_x") +
+  scale_colour_brewer(palette = "Dark2") +
+  labs(
+    title = "Effect of +25bp Repo Hike by Method",
+    subtitle = "Percentage change in spending across National, Urban, and Rural groups",
+    x = "% change in spending",
+    y = NULL,
+    colour = "Estimation Method",
+    shape = "Estimation Method"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.major.y = element_line(colour = "grey92"),
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(face = "bold", size = 11),
+    plot.title = element_text(face = "bold")
+  )
+
+```
+
+# What it means - in simple English
+
+*(The numbers quoted below come from our earlier run of the same analysis. R's results can differ a little because of different random draws and lag choices, but the story should be the same. Check them against the tables above.)*
+
+## The big picture
+
+**A 25bp repo-rate hike does not clearly change household spending in India within a year.** Almost every estimate is small, and for most groups the uncertainty band includes zero. That is a real finding: the repo rate is a weak lever on household spending from month to month. Inflation, industrial activity and festivals (October spikes of about 7%) matter much more.
+
+## National data (five income groups)
+
+* **All households:** about **+0.1%** after 12 months. Basically zero.
+* **Poorer groups (up to Rs 40k):** the VAR shows small *positive* numbers (+0.5% to +1.4%). Only the Rs 8-15k group is a little clear, and the ARDL and robust OLS do **not** confirm it. This is likely a statistical quirk, not proof that "hikes help the poor". Rate hikes happened when prices and nominal spending were both high.
+* **Richest group (above Rs 80k):** the estimate is negative (about **-1.4%**) but uncertain. This fits the idea that richer households borrow more and own more assets, so rates affect them more.
+* **Long-run test:** no group shows a long-run link between the repo rate and spending.
+
+## Urban vs rural
+
+* **All households:** urban about **-0.6%**, rural about **-0.8%** per 25bp hike. Both are small, negative and only borderline. **Urban and rural are not clearly different.**
+* **Urban upper-middle and rich bands (Rs 40k and above):** spending falls after hikes in several methods (about **-2% to -12%**). This is the clearest pattern. It fits the idea of costlier home, car and personal loans in cities.
+* **Rural bands:** similar signs but wide uncertainty, so we cannot say much. Rural households may rely less on formal credit, or the data may be noisier.
+* **Low-income bands:** positive effects appear (for example urban Rs 8-15k). **Do not read this as "hikes raise spending".** See the warning below.
+
+## Why we should be careful with income-band results
+
+CMIE income bands are fixed in rupees, but incomes keep rising. So households **move up** to higher bands over time. In the urban data, the share of the top band (above Rs 80k) grew from about 4% to 21%, while the lowest band nearly vanished. Band totals therefore mix two things: *how much households spend* and *which households sit in the band*. **Trust the "All groups" rows most.**
+
+## What it means for policy
+
+1. Rate changes alone will not do much to household spending; do not expect large swings from 25bp moves.
+2. Where rates do bite, it is mostly **richer urban households** with loans and assets.
+3. To protect poorer households, **prices (food, fuel) and fiscal support** matter more than the repo rate.
+4. The effect in towns and villages looks **similar** - no strong evidence that rural households are shielded or hit harder.
+
+# Limits of this study
+
+* **Short data:** only about 48-59 monthly observations and about 10 repo-rate changes. The tests have little power; "no effect found" is not "no effect exists".
+* **Nominal spending:** not adjusted for inflation. Real spending would be better.
+* **CPI:** some months repeat the previous value, so it looks partly filled-in.
+* **Band migration:** see section 8. A fixed panel of households would solve this.
+* **Repo change is not a pure surprise:** markets often expect RBI moves in advance.
+* **Many tests:** we ran 18 series x 3 methods. A few "significant" results are expected by chance. Trust patterns that repeat across methods.
+* **CMIE file vs Book2:** the CMIE urban/rural file runs to Aug 2026, but macro data end in Jan 2026, so we use the overlap (Sep 2021 - Jan 2026).
+* **Simple choices:** 2 VAR lags and 4 repo lags in the ARDL / OLS, fixed for simplicity.
+
+```{r session, echo=FALSE, results='hide'}
+sessionInfo()
+```
